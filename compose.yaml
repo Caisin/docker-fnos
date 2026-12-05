@@ -1,0 +1,29 @@
+services:
+  fnos:
+    image: fnos:trim-services
+    build:
+      context: .
+      args:
+        BASE_IMAGE: fnos:trim-rootfs
+    container_name: fnOS
+    restart: unless-stopped
+    cap_add:
+      - SYS_ADMIN
+      - SYS_RESOURCE
+      - NET_ADMIN
+      - BPF
+      - PERFMON
+    ports:
+      - "8088:5666"
+      - "8443:5667"
+    volumes:
+      - postgresql-data:/var/lib/postgresql/15/main
+      - ./data/fs:/fs
+    tmpfs:
+      - /run
+      - /run/lock
+      - /tmp
+      - /vol00
+
+volumes:
+  postgresql-data:

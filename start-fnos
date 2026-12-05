@@ -1,0 +1,125 @@
+#!/bin/bash
+set -Eeuo pipefail
+
+export container=docker
+
+PGDATA=/var/lib/postgresql/15/main
+SERVICE_LOG_DIR=/var/log/fnos-container
+mkdir -p "$PGDATA" "$SERVICE_LOG_DIR" /run /run/lock /tmp /fs /vol00/RemovableDisk
+
+# The login handler runs both PAM authentication and account checks through
+# the common-auth service name, so that stack must include the account rules.
+if ! grep -q '^@include common-account$' /etc/pam.d/common-auth; then
+    printf '\n@include common-account\n' >> /etc/pam.d/common-auth
+fi
+
+# Kiri bind-mounts /etc/hostname as a single file. systemd-hostnamed replaces
+# that file atomically, which fails with EBUSY while the bind mount is present.
+umount /etc/hostname 2>/dev/null || true
+
+service postgresql start
+if [ -x /etc/init.d/dbus ]; then
+    /etc/init.d/dbus start || true
+fi
+
+start_service() {
+    local name=$1
+    shift
+    "$@" >>"$SERVICE_LOG_DIR/$name.log" 2>&1 &
+    SERVICE_PIDS+=("$!")
+}
+
+SERVICE_PIDS=()
+start_service hostnamed /usr/lib/systemd/systemd-hostnamed
+for attempt in $(seq 1 30); do
+    if dbus-send --system --print-reply --dest=org.freedesktop.hostname1 \
+        /org/freedesktop/hostname1 org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
+        break
+    fi
+    if [ "$attempt" -eq 30 ]; then
+        echo "Timed out waiting for systemd-hostnamed" >&2
+        exit 1
+    fi
+    sleep 1
+done
+dbus-send --system --print-reply --dest=org.freedesktop.hostname1 \
+    /org/freedesktop/hostname1 org.freedesktop.hostname1.SetStaticHostname \
+    string:fnos boolean:false
+start_service hostname-keepalive /bin/sh -c \
+    'while :; do dbus-send --system --print-reply --dest=org.freedesktop.hostname1 /org/freedesktop/hostname1 org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1 || true; sleep 1; done'
+
+/usr/trim/bin/triminit
+
+NGINX_PID=
+
+wait_for_socket() {
+    local socket_path=$1
+    local attempts=0
+    until [ -S "$socket_path" ]; do
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 60 ]; then
+            echo "Timed out waiting for $socket_path" >&2
+            return 1
+        fi
+        sleep 1
+    done
+}
+
+cleanup() {
+    trap - EXIT INT TERM
+    for pid in "${SERVICE_PIDS[@]}" "$NGINX_PID"; do
+        if [ -n "$pid" ]; then
+            kill "$pid" 2>/dev/null || true
+        fi
+    done
+    for pid in "${SERVICE_PIDS[@]}" "$NGINX_PID"; do
+        if [ -n "$pid" ]; then
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+    service postgresql stop || true
+}
+
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+
+start_service trim /usr/trim/bin/trim
+wait_for_socket /run/trim_srv.socket
+start_service rpc-broker /usr/trim/bin/rpc_broker
+wait_for_socket /run/trim_app_cgi/rpcbroker
+start_service sysinfo /usr/trim/bin/sysinfo_service
+wait_for_socket /run/trim_app_cgi/sysinfo
+start_service resmon /usr/trim/bin/resmon_service
+wait_for_socket /run/trim_app_cgi/resmon
+start_service users /usr/trim/bin/usersrv
+wait_for_socket /run/trim_app_cgi/usersrv
+start_service ipblocker /usr/trim/bin/ipblocker
+wait_for_socket /run/trim_app_cgi/ipblocker
+start_service accounts /usr/trim/bin/accountsrv
+wait_for_socket /run/trim_app_cgi/accountsrv
+start_service network /usr/trim/bin/network_service
+wait_for_socket /run/trim_app_cgi/network
+start_service tfa /usr/trim/bin/trim_tfa
+wait_for_socket /var/run/tfa_uds.socket
+start_service sysdiag /usr/trim/bin/sysdiag
+wait_for_socket /run/trim_app_cgi/sysdiag
+start_service filestor /usr/trim/bin/filestor_service
+wait_for_socket /run/trim_app_cgi/filestor
+start_service http-cgi /usr/trim/bin/trim_http_cgi
+wait_for_socket /var/run/httpcgisrv.sock
+start_service security /usr/trim/bin/security_service
+wait_for_socket /run/trim_app_cgi/security
+start_service images /usr/trim/bin/imagesrv
+wait_for_socket /run/trim_app_cgi/imagesrv
+start_service app-control /usr/trim/bin/trim_sac
+wait_for_socket /var/run/trim_sac.socket
+start_service license /usr/trim/bin/trim_license
+start_service app-center /usr/trim/bin/trim_app_center
+start_service events /usr/trim/bin/eventlogger_service
+start_service file-monitor /usr/trim/bin/trim_file_monitor
+
+/usr/trim/bin/system_startup.sh
+
+/usr/trim/nginx/sbin/nginx -g 'daemon off;' &
+NGINX_PID=$!
+wait "$NGINX_PID"

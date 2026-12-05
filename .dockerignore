@@ -1,0 +1,8 @@
+.git
+.gitignore
+*.iso
+*.img
+*.tgz
+*.tar
+*.tar.gz
+data/

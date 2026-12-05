@@ -1,0 +1,11 @@
+# Official fnOS images and extracted root filesystems are user-provided inputs.
+*.iso
+*.img
+*.tgz
+*.tar
+*.tar.gz
+
+# Runtime data and local build outputs.
+data/
+*.qcow2
+*.raw
